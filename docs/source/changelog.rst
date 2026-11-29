@@ -2,6 +2,20 @@
 Change Log
 **********
 
+**Pyro 5.18** (unreleased)
+
+- Added an *independent* batch mode to ``BatchProxy`` (``batch(independent=True)`` or
+  ``batch.call_independent()``). Every call in such a batch is executed even if an earlier call fails,
+  and each call's own success or failure is reported in order via ``BatchResult`` / ``BatchCallResult``.
+  Results are streamed back per call, so on a transport interruption the client can tell confirmed
+  outcomes from unknown ones (unknown calls are never assumed to be not executed). Already-successful
+  calls are never re-executed when the remaining calls are resubmitted via ``remaining_calls()`` and
+  ``extend()``. An empty independent batch performs no remote call. The regular ``BatchProxy`` mode
+  keeps its original stop-at-first-error behaviour.
+- An exception that cannot be transmitted in a batch result (for example one whose class can't be
+  recreated on the client) is now reported as a plain error message for that call instead of breaking
+  the response.
+
 **Pyro 5.17**
 
 - Fixed slow ``locate_ns()`` on Windows: skipped reverse DNS lookup of 127.0.1.1 which caused 5+ second delays due to DNS timeout.

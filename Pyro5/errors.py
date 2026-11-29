@@ -63,6 +63,33 @@ class SerializeError(ProtocolError):
     pass
 
 
+class BatchError(PyroError):
+    """Base class for errors related to the outcome of calls in an independent batch."""
+    pass
+
+
+class BatchResultUnknownError(BatchError):
+    """
+    The outcome of one or more calls of an independent batch is unknown.
+    This happens for example when the connection was interrupted after the request was sent,
+    but before the result of the call was received. The call may or may not have been executed
+    on the server, so it must not be treated as if it was not executed.
+    """
+    def __init__(self, message, results=None):
+        super(BatchResultUnknownError, self).__init__(message)
+        self.results = results or []
+
+
+class BatchCallNotExecutedError(BatchError):
+    """
+    A call of an independent batch was definitely not executed
+    (for example because the daemon rejected the whole batch before executing any call).
+    """
+    def __init__(self, message, results=None):
+        super(BatchCallNotExecutedError, self).__init__(message)
+        self.results = results or []
+
+
 def get_pyro_traceback(ex_type=None, ex_value=None, ex_tb=None):
     """Returns a list of strings that form the traceback information of a
     Pyro exception. Any remote Pyro exception information is included.

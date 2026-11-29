@@ -19,7 +19,8 @@ except ImportError:
 
 log = logging.getLogger("Pyro5.client")
 
-__all__ = ["Proxy", "BatchProxy", "SerializedBlob"]
+__all__ = ["Proxy", "BatchProxy", "SerializedBlob", "BatchResult", "BatchCallResult",
+           "BATCH_ITEM_OK", "BATCH_ITEM_FAILED", "BATCH_ITEM_UNKNOWN", "BATCH_ITEM_NOT_EXECUTED"]
 
 
 class Proxy(object):
@@ -447,6 +448,143 @@ class Proxy(object):
             flags |= protocol.FLAGS_ONEWAY
         return self._pyroInvoke("<batch>", calls, None, flags)
 
+    def _pyroInvokeBatchIndependent(self, calls):
+        """
+        Perform a batch of independent calls: every call is executed on the server regardless of the
+        outcome of the other calls, and the individual outcome of each call is reported in order.
+        Returns a :class:`BatchResult`.
+
+        The request is sent once. The results are received incrementally, one message per call, followed
+        by a final message that marks the batch as complete. If the connection is interrupted, the calls
+        whose outcome has already been received are kept, and all remaining calls are marked with status
+        ``BATCH_ITEM_UNKNOWN`` (they may or may not have been executed on the server). There is no automatic
+        retry of any call in this mode.
+        """
+        self.__check_owner()
+        current_context.response_annotations = {}
+        results = [BatchCallResult(index, method, BATCH_ITEM_UNKNOWN) for index, (method, _args, _kwargs) in enumerate(calls)]
+        callmap = {index: (method, args, kwargs) for index, (method, args, kwargs) in enumerate(calls)}
+        # If the connection can't even be established, nothing was sent, so nothing was executed.
+        # The connection error is raised as usual (just like a regular proxy call), because the
+        # caller can safely retry the whole batch in this case.
+        if self._pyroConnection is None:
+            try:
+                self.__pyroCreateConnection()
+            except errors.CommunicationError:
+                for r in results:
+                    r.status = BATCH_ITEM_NOT_EXECUTED
+                raise
+        serializer = serializers.serializers[self._pyroSerializer or config.SERIALIZER]
+        objectId = self._pyroConnection.objectId
+        data = serializer.dumpsCall(objectId, "<batch>", calls, {})
+        self._pyroSeq = (self._pyroSeq + 1) & 0xffff
+        msg = protocol.SendingMessage(protocol.MSG_INVOKE, protocol.FLAGS_BATCH | protocol.FLAGS_BATCH_INDEPENDENT,
+                                      self._pyroSeq, serializer.serializer_id, data,
+                                      annotations=current_context.annotations)
+        if config.LOGWIRE:
+            protocol.log_wiredata(log, "proxy wiredata sending (independent batch)", msg)
+        try:
+            self._pyroConnection.send(msg.data)
+            del msg  # invite GC to collect the object, don't wait for out-of-scope
+        except (errors.CommunicationError, KeyboardInterrupt):
+            # The request may or may not have reached the daemon, so we cannot tell whether any call
+            # was executed. Mark all calls unknown and close the connection to avoid a corrupted stream.
+            self._pyroRelease()
+            return BatchResult(results, callmap)
+        # Receive the response messages, one per call, until the daemon reports the batch is complete.
+        # The daemon sends them in call order, so the next expected result index is also tracked to expose
+        # the exact point up to which the daemon's progress was confirmed.
+        expected_index = 0
+        while True:
+            try:
+                msg = protocol.recv_stub(self._pyroConnection, [protocol.MSG_RESULT])
+            except (errors.CommunicationError, KeyboardInterrupt):
+                # Transport interrupted. Calls we did not receive a result for stay 'unknown';
+                # they must not be treated as 'not executed'.
+                self._pyroRelease()
+                return BatchResult(results, callmap)
+            if config.LOGWIRE:
+                protocol.log_wiredata(log, "proxy wiredata received (independent batch)", msg)
+            try:
+                self.__pyroCheckSequence(msg.seq)
+                if msg.serializer_id != serializer.serializer_id:
+                    raise errors.SerializeError("invalid serializer in response: %d" % msg.serializer_id)
+                if msg.annotations:
+                    current_context.response_annotations = msg.annotations
+                if msg.flags & protocol.FLAGS_EXCEPTION:
+                    exc = serializer.loads(msg.data)
+                    self._pyroRelease()
+                    if expected_index == 0:
+                        # The daemon rejected the batch as a whole before executing any call:
+                        # every call is definitely not executed.
+                        for r in results:
+                            r.status = BATCH_ITEM_NOT_EXECUTED
+                        if isinstance(exc, BaseException):
+                            raise exc
+                        raise errors.PyroError("independent batch was rejected: %s" % exc)
+                    # The daemon aborted the batch after some calls were already confirmed.
+                    # The confirmed outcomes stay valid; the remaining calls are unknown (they may
+                    # or may not have been executed). Report this on the result rather than raising,
+                    # so the caller can still see and use the confirmed outcomes.
+                    if not isinstance(exc, BaseException):
+                        exc = errors.PyroError("independent batch aborted: %s" % exc)
+                    return BatchResult(results, callmap, error=exc)
+                if msg.flags & protocol.FLAGS_BATCH_COMPLETE:
+                    # Final message. Any call we didn't get a result for is reported by the daemon as not executed.
+                    serializer.loads(msg.data)
+                    for r in results:
+                        if r.status == BATCH_ITEM_UNKNOWN:
+                            r.status = BATCH_ITEM_NOT_EXECUTED
+                    return BatchResult(results, callmap)
+                if not (msg.flags & protocol.FLAGS_BATCH_ITEMRESULT):
+                    if msg.flags & protocol.FLAGS_BATCH:
+                        # a regular (stop-at-first-error) batch response. This happens when the daemon is too old
+                        # to understand the independent mode. We cannot tell which calls it executed, so all
+                        # outcomes stay unknown - we must not assume any of them was not executed.
+                        self._pyroRelease()
+                        return BatchResult(results, callmap, error=errors.PyroError(
+                            "the server does not support independent batch calls (the daemon is too old)"))
+                    raise errors.ProtocolError("unexpected response message in independent batch")
+                try:
+                    index, status, value = serializer.loads(msg.data)
+                except Exception as xv:
+                    # The daemon sent the result of the next call, but we cannot decode it. This is a failure
+                    # of that single call (e.g. its result or exception class cannot be recreated here) and not
+                    # a reason to abort the whole batch: the following calls are still transmitted.
+                    if not isinstance(xv, errors.SecurityError):
+                        index = expected_index
+                        results[index].status = BATCH_ITEM_FAILED
+                        results[index].exception = errors.PyroError(
+                            "could not deserialize the result of batch call %d: %s: %s" % (index, type(xv).__name__, xv))
+                        expected_index += 1
+                        continue
+                    raise
+                if index != expected_index or not (0 <= index < len(results)):
+                    raise errors.ProtocolError("unexpected batch result index %r (expected %r)" % (index, expected_index))
+                r = results[index]
+                if status == BATCH_ITEM_OK:
+                    r.status = BATCH_ITEM_OK
+                    r.value = value
+                elif status == BATCH_ITEM_FAILED:
+                    r.status = BATCH_ITEM_FAILED
+                    if isinstance(value, core._ExceptionWrapper):
+                        r.exception = value.exception
+                    elif isinstance(value, str):
+                        # the daemon could not transmit the actual exception, only a plain message
+                        r.exception = errors.PyroError(value)
+                    else:
+                        r.exception = value
+                else:
+                    raise errors.ProtocolError("invalid batch result status: %r" % (status,))
+                expected_index += 1
+            except (errors.CommunicationError, KeyboardInterrupt):
+                self._pyroRelease()
+                raise
+            except Exception:
+                # Protocol error or deserialization problem: we can no longer trust this response stream.
+                self._pyroRelease()
+                raise
+
     def _pyroValidateHandshake(self, response):
         """
         Process and validate the initial connection handshake response data received from the daemon.
@@ -589,12 +727,165 @@ class _BatchedRemoteMethod(object):
         self.__calls.append((self.__name, args, kwargs))
 
 
+# The status of a single call in an independent batch.
+# These are shared with the wire protocol, see Pyro5.protocol.
+BATCH_ITEM_OK = protocol.BATCH_ITEM_OK
+BATCH_ITEM_FAILED = protocol.BATCH_ITEM_FAILED
+BATCH_ITEM_UNKNOWN = protocol.BATCH_ITEM_UNKNOWN
+BATCH_ITEM_NOT_EXECUTED = protocol.BATCH_ITEM_NOT_EXECUTED
+
+
+class BatchCallResult(object):
+    """
+    The outcome of one individual call in a batch of independent calls.
+
+    ``status`` is one of the ``BATCH_ITEM_*`` constants defined in :mod:`Pyro5.client`.
+    When the status is ``BATCH_ITEM_OK``, ``value`` holds the result of the call.
+    When the status is ``BATCH_ITEM_FAILED``, ``exception`` holds the (remote) exception that was raised.
+    For the statuses ``BATCH_ITEM_UNKNOWN`` and ``BATCH_ITEM_NOT_EXECUTED``, both ``value`` and
+    ``exception`` are ``None``. ``index`` is the position of the call in the batch, ``method`` the
+    name of the remote method that was called.
+    """
+
+    def __init__(self, index, method, status, value=None, exception=None):
+        self.index = index
+        self.method = method
+        self.status = status
+        self.value = value
+        self.exception = exception
+
+    @property
+    def ok(self):
+        """True if the call was executed successfully."""
+        return self.status == BATCH_ITEM_OK
+
+    @property
+    def confirmed(self):
+        """True if the outcome of the call is known (either success or failure), False if it's unknown."""
+        return self.status in (BATCH_ITEM_OK, BATCH_ITEM_FAILED)
+
+    def raise_for_status(self):
+        """Raises the remote exception if the call failed. Returns the result value otherwise."""
+        if self.status == BATCH_ITEM_FAILED:
+            wrapper = core._ExceptionWrapper(self.exception)
+            wrapper.raiseIt()
+        elif self.status == BATCH_ITEM_UNKNOWN:
+            raise errors.BatchResultUnknownError("the outcome of batch call %d (%s) is unknown" % (self.index, self.method))
+        elif self.status == BATCH_ITEM_NOT_EXECUTED:
+            raise errors.BatchCallNotExecutedError("batch call %d (%s) was not executed" % (self.index, self.method))
+        return self.value
+
+    def __repr__(self):
+        return "<%s.%s at 0x%x; #%d %s -> %s>" % (self.__class__.__module__, self.__class__.__name__,
+                                                   id(self), self.index, self.method, self.status)
+
+
+class BatchResult(object):
+    """
+    The detailed result of a batch of independent calls.
+    It holds a :class:`BatchCallResult` for every individual call in the batch, in the same order.
+
+    ``complete`` indicates whether the outcome of every call is known (confirmed).
+    If it is False, the connection was interrupted and the outcome of one or more calls is unknown;
+    those calls have the status ``BATCH_ITEM_UNKNOWN``. They must not be treated as "not executed".
+
+    ``error`` holds the whole-batch error (a :class:`Pyro5.errors.PyroError` or remote exception)
+    if the daemon rejected the batch as a whole, or ``None``.
+    """
+
+    def __init__(self, results, calls=None, error=None):
+        self.results = results
+        # mapping of call index -> (method, args, kwargs), used for resubmission
+        self._calls = dict(calls or {})
+        self.error = error
+
+    def __repr__(self):
+        return "<%s.%s at 0x%x; %d calls, complete=%s>" % (self.__class__.__module__, self.__class__.__name__,
+                                                           id(self), len(self.results), self.complete)
+
+    def __iter__(self):
+        return iter(self.results)
+
+    def __len__(self):
+        return len(self.results)
+
+    def __getitem__(self, item):
+        return self.results[item]
+
+    @property
+    def complete(self):
+        """True if the outcome of every call is known, False if at least one outcome is unknown."""
+        return not any(r.status == BATCH_ITEM_UNKNOWN for r in self.results)
+
+    @property
+    def confirmed(self):
+        """Returns the list of calls of which the outcome is known (success or failure)."""
+        return [r for r in self.results if r.confirmed]
+
+    @property
+    def unknown(self):
+        """Returns the list of calls of which the outcome is unknown."""
+        return [r for r in self.results if r.status == BATCH_ITEM_UNKNOWN]
+
+    @property
+    def failed(self):
+        """Returns the list of calls that were executed but failed."""
+        return [r for r in self.results if r.status == BATCH_ITEM_FAILED]
+
+    @property
+    def not_executed(self):
+        """Returns the list of calls that were definitely not executed."""
+        return [r for r in self.results if r.status == BATCH_ITEM_NOT_EXECUTED]
+
+    @property
+    def successful(self):
+        """Returns the list of calls that were executed successfully."""
+        return [r for r in self.results if r.status == BATCH_ITEM_OK]
+
+    @property
+    def values(self):
+        """Returns the result values of all successful calls, in order."""
+        return [r.value for r in self.results if r.status == BATCH_ITEM_OK]
+
+    def remaining_calls(self, include_failed=True, include_unknown=False):
+        """
+        Returns the calls that have not been confirmed successful, as a list of
+        ``(index, method, args, kwargs)`` tuples. Calls that already succeeded are never included,
+        so resubmitting this list will not execute them again.
+        Failed calls are included by default (they were executed but did not succeed).
+        Calls with an unknown outcome are *not* included unless ``include_unknown=True`` is passed,
+        because they may already have been executed and must not automatically be treated as not executed.
+        """
+        result = []
+        for r in self.results:
+            if r.status == BATCH_ITEM_OK:
+                continue
+            if r.status == BATCH_ITEM_UNKNOWN and not include_unknown:
+                continue
+            if r.status == BATCH_ITEM_FAILED and not include_failed:
+                continue
+            call = self._calls.get(r.index)
+            if call is not None:
+                method, args, kwargs = call
+                result.append((r.index, method, args, kwargs))
+        return result
+
+
 class BatchProxy(object):
     """Proxy that lets you batch multiple method calls into one.
     It is constructed with a reference to the normal proxy that will
     carry out the batched calls. Call methods on this object that you want to batch,
     and finally call the batch proxy itself. That call will return a generator
-    for the results of every method call in the batch (in sequence)."""
+    for the results of every method call in the batch (in sequence).
+
+    By default the "stop at first error" mode is used: the daemon executes the calls in
+    sequence and stops when one of them raises an exception. The results generator then
+    raises that exception and no results after it are produced (the remaining calls are not executed).
+
+    If you want each call to be independent of the others, invoke the batch with
+    ``independent=True`` (see :meth:`call_independent`). In that mode the daemon executes
+    *all* calls even if some of them fail, and reports the individual outcome of every call.
+    That mode is documented separately on :class:`BatchResult`."""
 
     def __init__(self, proxy):
         self.__proxy = proxy
@@ -621,12 +912,55 @@ class BatchProxy(object):
             else:
                 yield result  # it is a regular result object, yield that and continue.
 
-    def __call__(self, oneway=False):
+    def __call__(self, oneway=False, independent=False):
+        if independent:
+            if oneway:
+                raise errors.PyroError("an independent batch cannot be oneway, because its per-call outcome must be reported")
+            return self.call_independent()
         self.__proxy._pyroClaimOwnership()
         results = self.__proxy._pyroInvokeBatch(self.__calls, oneway)
         self.__calls = []  # clear for re-use
         if not oneway:
             return self.__resultsgenerator(results)
+
+    def call_independent(self):
+        """
+        Execute the collected calls as a batch of *independent* calls, and return a :class:`BatchResult`.
+
+        Every call is executed regardless of the outcome of the other calls, and the result
+        reports the individual outcome (success or failure) of each call in order.
+        A failed call does not prevent the remaining calls from being executed.
+        When the connection is interrupted the calls whose outcome was not yet confirmed
+        are reported as ``BATCH_ITEM_UNKNOWN`` (see :class:`BatchCallResult`); they are *not*
+        silently treated as "not executed", and they will not be retried automatically.
+
+        An empty batch does not perform any remote call; it returns an empty, complete result.
+        The collected calls are cleared regardless of the outcome, so that the same calls are never
+        accidentally executed again; use :meth:`BatchResult.remaining_calls` and :meth:`extend` to
+        deliberately resubmit the calls that still need to be executed.
+        """
+        calls = self.__calls
+        self.__calls = []  # clear for re-use, even if the invocation fails
+        if not calls:
+            return BatchResult([])
+        self.__proxy._pyroClaimOwnership()
+        return self.__proxy._pyroInvokeBatchIndependent(calls)
+
+    def extend(self, callresults):
+        """
+        Add calls to this batch for resubmission, based on the calls in the given list.
+        Each item must be a ``(method, args, kwargs)`` tuple or a ``(index, method, args, kwargs)``
+        tuple, as produced by :meth:`BatchResult.remaining_calls`.
+        This is meant to resubmit only the calls that have not completed successfully, so calls
+        that were already confirmed successful are not executed a second time.
+        """
+        for call in callresults:
+            if len(call) == 4:
+                _, method, args, kwargs = call
+            else:
+                method, args, kwargs = call
+            self.__calls.append((method, args, kwargs))
+        return self
 
     def _pyroInvoke(self, name, args, kwargs):
         # ignore all parameters, we just need to execute the batch

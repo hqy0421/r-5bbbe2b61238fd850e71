@@ -382,6 +382,36 @@ class TestServerOnce:
             tblines = "\n".join(Pyro5.errors.get_pyro_traceback(x.type, x.value, x.tb))
             assert "unsupported serialized class" in tblines
 
+    def testBatchIndependentFailedSerialization(self):
+        # an exception that can't be serialized only fails its own call; the batch continues
+        with Pyro5.client.Proxy(self.objectUri) as p:
+            batch = Pyro5.client.BatchProxy(p)
+            batch.multiply(2, 3)
+            batch.nonserializableException()
+            batch.multiply(4, 5)
+            result = batch(independent=True)
+            assert result.complete
+            assert [r.status for r in result] == [Pyro5.client.BATCH_ITEM_OK,
+                                                  Pyro5.client.BATCH_ITEM_FAILED,
+                                                  Pyro5.client.BATCH_ITEM_OK]
+            assert result.values == [6, 20]
+            assert isinstance(result.failed[0].exception, Pyro5.errors.PyroError)
+
+    def testBatchIndependentUnexposed(self):
+        # calling an unknown/unexposed method fails only that call, the batch continues
+        with Pyro5.client.Proxy(self.objectUri) as p:
+            batch = Pyro5.client.BatchProxy(p)
+            batch.multiply(2, 3)
+            batch.doesNotExist(1)
+            batch.multiply(4, 5)
+            result = batch(independent=True)
+            assert result.complete
+            assert result[0].status == Pyro5.client.BATCH_ITEM_OK
+            assert result[1].status == Pyro5.client.BATCH_ITEM_FAILED
+            assert isinstance(result[1].exception, AttributeError)
+            assert result[2].status == Pyro5.client.BATCH_ITEM_OK
+            assert result.values == [6, 20]
+
     def testBatchProxy(self):
         with Pyro5.client.Proxy(self.objectUri) as p:
             batch = Pyro5.client.BatchProxy(p)
@@ -410,6 +440,92 @@ class TestServerOnce:
             duration = time.time() - begin
             assert duration < 0.1, "oneway batch with delay should return almost immediately"
             assert results is None
+
+    def testBatchIndependent(self):
+        # every call is executed, even the ones after a failing call, and each outcome is reported in order
+        with Pyro5.client.Proxy(self.objectUri) as p:
+            batch = Pyro5.client.BatchProxy(p)
+            assert batch.multiply(7, 6) is None
+            assert batch.divide(999, 3) is None
+            assert batch.ping() is None
+            assert batch.divide(999, 0) is None    # this one fails
+            assert batch.multiply(3, 4) is None    # this one must still be executed
+            result = batch(independent=True)
+            assert isinstance(result, Pyro5.client.BatchResult)
+            assert result.complete
+            assert not result.unknown
+            assert len(result) == 5
+            assert [r.index for r in result] == [0, 1, 2, 3, 4]
+            assert [r.status for r in result] == [Pyro5.client.BATCH_ITEM_OK,
+                                                  Pyro5.client.BATCH_ITEM_OK,
+                                                  Pyro5.client.BATCH_ITEM_OK,
+                                                  Pyro5.client.BATCH_ITEM_FAILED,
+                                                  Pyro5.client.BATCH_ITEM_OK]
+            assert result.values == [42, 333, None, 12]
+            assert [type(r.exception) for r in result.failed] == [ZeroDivisionError]
+            # the failing call's remote traceback is available too
+            tb = "".join(Pyro5.errors.get_pyro_traceback(type(result.failed[0].exception), result.failed[0].exception,
+                                                         result.failed[0].exception.__traceback__))
+            assert "ZeroDivisionError" in tb
+
+    def testBatchIndependentEmpty(self):
+        # an empty independent batch performs no actual call at all
+        with Pyro5.client.Proxy(self.objectUri) as p:
+            batch = Pyro5.client.BatchProxy(p)
+            result = batch.call_independent()
+            assert isinstance(result, Pyro5.client.BatchResult)
+            assert len(result) == 0
+            assert result.complete
+            assert result.values == []
+
+    def testBatchIndependentResubmit(self):
+        # resubmitting after a partial result must not re-execute already-successful calls
+        with Pyro5.client.Proxy(self.objectUri) as p:
+            batch = Pyro5.client.BatchProxy(p)
+            batch.multiply(2, 3)
+            batch.divide(1, 0)      # fails
+            batch.multiply(4, 5)
+            result = batch(independent=True)
+            assert result.values == [6, 20]
+            assert len(result.failed) == 1
+            # the successful calls are not in the resubmission list
+            remaining = result.remaining_calls()
+            assert [c[1] for c in remaining] == ["divide"]
+            # resubmit them on a fresh batch
+            batch2 = Pyro5.client.BatchProxy(p)
+            batch2.extend(remaining)
+            result2 = batch2.call_independent()
+            assert len(result2) == 1
+            assert result2[0].status == Pyro5.client.BATCH_ITEM_FAILED
+
+    def testBatchIndependentCfRejectsOneway(self):
+        with Pyro5.client.Proxy(self.objectUri) as p:
+            batch = Pyro5.client.BatchProxy(p)
+            batch.multiply(1, 2)
+            with pytest.raises(Pyro5.errors.PyroError):
+                batch(oneway=True, independent=True)
+
+    def testBatchIndependentUnknownOnTimeout(self):
+        # a call whose outcome was not received before the connection broke must be reported as unknown,
+        # and never automatically treated as 'not executed'.
+        Pyro5.config.SERIALIZER = "serpent"
+        with Pyro5.client.Proxy(self.objectUri) as p:
+            p._pyroTimeout = 0.1
+            batch = Pyro5.client.BatchProxy(p)
+            batch.multiply(1, 2)
+            batch.delay(1)          # takes too long, causes a timeout mid-batch
+            batch.multiply(3, 4)
+            result = batch(independent=True)
+            assert not result.complete
+            assert result[0].status == Pyro5.client.BATCH_ITEM_OK
+            assert result[0].value == 2
+            assert result[1].status == Pyro5.client.BATCH_ITEM_UNKNOWN
+            assert result[2].status == Pyro5.client.BATCH_ITEM_UNKNOWN
+            assert [r.index for r in result.unknown] == [1, 2]
+            # by default, unknown calls must not be resubmitted automatically
+            assert result.remaining_calls() == []
+            # but they are explicitly available when asked for
+            assert [c[0] for c in result.remaining_calls(include_unknown=True)] == [1, 2]
 
     def testPyroTracebackNormal(self):
         with Pyro5.client.Proxy(self.objectUri) as p:

@@ -438,6 +438,10 @@ class Daemon(object):
                 if inspect.isclass(obj):
                     obj = self._getInstance(obj, conn)
                 if request_flags & protocol.FLAGS_BATCH:
+                    if request_flags & protocol.FLAGS_BATCH_INDEPENDENT:
+                        # independent batch: execute every call, report the outcome of each one separately
+                        self._handleIndependentBatch(obj, vargs, conn, request_seq, serializer)
+                        return
                     # batched method calls, loop over them all and collect all results
                     data = []
                     for method, vargs, kwargs in vargs:
@@ -523,6 +527,78 @@ class Daemon(object):
                         self._sendExceptionResponse(conn, request_seq, request_serializer_id, xv, tblines)
             if isCallback or isinstance(xv, (errors.CommunicationError, errors.SecurityError)):
                 raise  # re-raise if flagged as callback, communication or security error.
+
+    def _handleIndependentBatch(self, obj, calls, conn, request_seq, serializer):
+        """
+        Execute the calls of an independent batch and send the outcome of each call to the client.
+        Every call is executed, even if an earlier call failed. The results are sent one message per call,
+        in the order of the calls, followed by a final 'complete' message.
+
+        Because the results are streamed back while the batch is still running, a client that loses the
+        connection can tell exactly which calls it has received a confirmed outcome for, and which ones
+        are still unknown. A call for which no result was received may or may not have been executed, so
+        the client must not assume that it wasn't. This is why the 'complete' message is only sent after
+        the last call has finished: its absence means that the outcome of the trailing calls is unknown.
+
+        A streaming (iterator) result is not supported in batch mode, just like in the regular batch mode;
+        such a result is serialized as-is and may fail to serialize.
+        """
+        response_flags = protocol.FLAGS_BATCH | protocol.FLAGS_BATCH_ITEMRESULT
+        for index, (methodname, vargs, kwargs) in enumerate(calls):
+            data = self.__independentBatchItemResult(obj, index, methodname, vargs, kwargs, serializer)
+            msg = protocol.SendingMessage(protocol.MSG_RESULT, response_flags, request_seq, serializer.serializer_id, data,
+                                          annotations=self.__annotations())
+            current_context.response_annotations = {}
+            if config.LOGWIRE:
+                protocol.log_wiredata(log, "daemon wiredata sending (independent batch item)", msg)
+            conn.send(msg.data)
+        # final message: the batch has been fully processed. Its arrival tells the client that
+        # the outcome of every call is confirmed.
+        data = serializer.dumps(len(calls))
+        msg = protocol.SendingMessage(protocol.MSG_RESULT, protocol.FLAGS_BATCH | protocol.FLAGS_BATCH_COMPLETE,
+                                      request_seq, serializer.serializer_id, data, annotations=self.__annotations())
+        current_context.response_annotations = {}
+        if config.LOGWIRE:
+            protocol.log_wiredata(log, "daemon wiredata sending (independent batch complete)", msg)
+        conn.send(msg.data)
+
+    def __independentBatchItemResult(self, obj, index, methodname, vargs, kwargs, serializer):
+        """Execute one call of an independent batch and return the serialized outcome."""
+        try:
+            method = _get_attribute(obj, methodname)
+        except (errors.CommunicationError, errors.SecurityError):
+            raise
+        except Exception as xv:
+            # an unknown/unexposed attribute is a normal per-call failure, not a daemon problem
+            xv._pyroTraceback = errors.format_traceback(detailed=config.DETAILED_TRACEBACK)
+            return serializer.dumps((index, protocol.BATCH_ITEM_FAILED, core._ExceptionWrapper(xv)))
+        try:
+            result = method(*vargs, **kwargs)  # this is the actual method call to the Pyro object
+            return serializer.dumps((index, protocol.BATCH_ITEM_OK, result))
+        except (errors.CommunicationError, errors.SecurityError) as xv:
+            # Communication errors are about the connection itself, and security errors must be propagated.
+            # A SerializeError, however, is a per-call failure (e.g. an unserializable result), so it is
+            # handled below just like any other exception raised by the call.
+            if not isinstance(xv, errors.SerializeError):
+                raise
+            return self.__independentBatchFailureResult(index, method, vargs, kwargs, xv, serializer)
+        except Exception as xv:
+            return self.__independentBatchFailureResult(index, method, vargs, kwargs, xv, serializer)
+
+    def __independentBatchFailureResult(self, index, method, vargs, kwargs, xv, serializer):
+        """Serialize the failure of one call of an independent batch, falling back to a generic error if needed."""
+        try:
+            self.methodcall_error_handler(self, current_context.client_sock_addr, method, vargs, kwargs, xv)
+        except Exception:
+            log.warning("methodcall_error_handler raised an error", exc_info=True)
+        xv._pyroTraceback = errors.format_traceback(detailed=config.DETAILED_TRACEBACK)
+        try:
+            return serializer.dumps((index, protocol.BATCH_ITEM_FAILED, core._ExceptionWrapper(xv)))
+        except Exception:
+            # even the error could not be serialized, report a plain generic error message for this call
+            # (this keeps the batch decodable on the client so the remaining calls are still reported)
+            message = "could not transmit the result or exception of batch call %d: %s: %s" % (index, type(xv).__name__, xv)
+            return serializer.dumps((index, protocol.BATCH_ITEM_FAILED, message))
 
     def _clientDisconnect(self, conn):
         with self._disconnect_lock:

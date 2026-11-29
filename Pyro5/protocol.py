@@ -56,6 +56,19 @@ FLAGS_BATCH = 1 << 3
 FLAGS_ITEMSTREAMRESULT = 1 << 4
 FLAGS_KEEPSERIALIZED = 1 << 5
 FLAGS_CORR_ID = 1 << 6
+# Independent batch mode. In this mode the daemon executes every call in the batch
+# (even when an earlier call failed) and reports every individual outcome separately.
+FLAGS_BATCH_INDEPENDENT = 1 << 7
+# marks a response message that contains the outcome of one individual call of an independent batch
+FLAGS_BATCH_ITEMRESULT = 1 << 8
+# marks the final response message of an independent batch
+FLAGS_BATCH_COMPLETE = 1 << 9
+
+# status of an individual call in an independent batch (used in the wire protocol):
+BATCH_ITEM_OK = "ok"                      # the call was executed successfully
+BATCH_ITEM_FAILED = "failed"              # the call was executed but raised an exception
+BATCH_ITEM_UNKNOWN = "unknown"            # outcome unknown (e.g. connection lost)
+BATCH_ITEM_NOT_EXECUTED = "not_executed"  # the call was definitely not executed
 
 # wire protocol version. Note that if this gets updated, Pyrolite might need an update too.
 PROTOCOL_VERSION = 502

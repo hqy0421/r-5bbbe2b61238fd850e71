@@ -279,11 +279,12 @@ How it works:
 You create a batch proxy using this: ``batch = Pyro5.api.BatchProxy(proxy)``.
 The signature of the batch proxy call is as follows:
 
-.. py:method:: batchproxy.__call__([oneway=False])
+.. py:method:: batchproxy.__call__([oneway=False, independent=False])
 
     Invoke the batch and when done, returns a generator that produces the results of every call, in order.
     If ``oneway==True``, perform the whole batch as one-way calls, and return ``None`` immediately.
-    If ``asynchronous==True``, perform the batch asynchronously, and return an asynchronous call result object immediately.
+    If ``independent==True``, use the :ref:`independent batch mode <independent-batches>` instead and
+    return a :class:`Pyro5.client.BatchResult` object.  ``oneway`` and ``independent`` cannot be combined.
 
 **Simple example**::
 
@@ -300,6 +301,59 @@ The signature of the batch proxy call is as follows:
 
     results = batch(oneway=True)
     # results==None
+
+With the regular batch mode, the calls are executed in order and the daemon stops at the first
+call that raises an exception: that exception is raised from the result generator and no further
+calls are performed.  Use the independent batch mode described below if that is not what you want.
+
+.. index:: independent batch calls
+
+.. _independent-batches:
+
+Independent batch calls
+-----------------------
+Sometimes the calls in a batch are independent of each other, and you want all of them to be executed
+even if one of them fails.  For this use case there is a separate mode that must be selected explicitly::
+
+    batch = Pyro5.api.BatchProxy(proxy)
+    batch.method1()
+    batch.method2()     # suppose this one fails
+    batch.method3()     # ...but this one must still run
+    result = batch(independent=True)   # or: batch.call_independent()
+
+Each call now produces its own outcome, in the order of the calls, without stopping the batch:
+
+* ``method1`` may succeed, ``method2`` may fail with its own business exception,
+  and ``method3`` is still executed afterwards.
+* Instead of a generator, you get a single :class:`Pyro5.client.BatchResult` object that holds one
+  :class:`Pyro5.client.BatchCallResult` per call.  Use ``result[0]``, ``result.values``, or the ``result.successful``,
+  ``result.failed``, ``result.unknown`` and ``result.not_executed`` groupings to inspect them.
+  Each entry has a ``status`` that is one of ``BATCH_ITEM_OK``, ``BATCH_ITEM_FAILED``,
+  ``BATCH_ITEM_UNKNOWN`` or ``BATCH_ITEM_NOT_EXECUTED``.  ``raise_for_status()`` on an entry returns
+  its value, or raises the recorded exception.
+* An empty independent batch performs no remote call at all; you simply get an empty result.
+
+The daemon streams one result message per call back to the client while the batch is still running,
+followed by a final 'complete' message.  If the connection is interrupted halfway, the outcomes that
+were already received are kept, and the calls whose outcome was not received are reported with status
+``BATCH_ITEM_UNKNOWN``.  An unknown outcome means that the call *may or may not* have been executed:
+it is never silently assumed to not have executed.  Only when the daemon rejected the entire batch
+before executing anything are the calls reported as ``BATCH_ITEM_NOT_EXECUTED`` (definitely not run).
+A ``BatchResult`` is ``complete`` when every call has a confirmed outcome.
+
+Calls that already succeeded are never executed again if you resubmit the batch.  ``remaining_calls()``
+gives you the calls that still need to be executed (failed and definitely-not-executed calls; unknown
+calls only if you ask for them with ``include_unknown=True``), and these can be submitted again with
+``extend()``::
+
+    batch = Pyro5.api.BatchProxy(proxy)
+    batch.method1()
+    batch.method2()
+    result = batch(independent=True)
+    # ... later, retry only the calls that did not succeed:
+    retry = Pyro5.api.BatchProxy(proxy)
+    retry.extend(result.remaining_calls())
+    result2 = retry.call_independent()
 
 
 See the `batchedcalls example <https://github.com/irmen/Pyro5/tree/master/examples/batchedcalls>`_ for more details.

@@ -24,6 +24,15 @@ def crash(arg=100):
 
 
 class TestErrors:
+    def testBatchErrorTypes(self):
+        assert issubclass(errors.BatchError, errors.PyroError)
+        assert issubclass(errors.BatchResultUnknownError, errors.BatchError)
+        assert issubclass(errors.BatchCallNotExecutedError, errors.BatchError)
+        exc = errors.BatchResultUnknownError("unknown", results=[1, 2, 3])
+        assert exc.results == [1, 2, 3]
+        exc = errors.BatchCallNotExecutedError("not executed")
+        assert exc.results == []
+
     def testFormatTracebackNormal(self):
         with pytest.raises(ZeroDivisionError) as x:
             crash()

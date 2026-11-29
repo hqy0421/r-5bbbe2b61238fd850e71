@@ -3,6 +3,7 @@ import pytest
 import Pyro5.protocol
 import Pyro5.errors
 import Pyro5.protocol
+import Pyro5.client
 import Pyro5.serializers
 import Pyro5.errors
 from Pyro5.protocol import SendingMessage, ReceivingMessage
@@ -13,6 +14,28 @@ class TestSendingMessage:
     def test_create(self):
         msg = Pyro5.protocol.SendingMessage(Pyro5.protocol.MSG_INVOKE, 0, 42, 99, b"abcdefg")
         assert len(msg.data) > 1
+
+    def test_independent_batch_flags(self):
+        # the independent-batch flags are distinct free bits of the flags field
+        flags = (Pyro5.protocol.FLAGS_BATCH, Pyro5.protocol.FLAGS_BATCH_INDEPENDENT,
+                 Pyro5.protocol.FLAGS_BATCH_ITEMRESULT, Pyro5.protocol.FLAGS_BATCH_COMPLETE)
+        assert len(set(flags)) == len(flags)
+        for f in flags:
+            assert 0 < f < (1 << 16)
+        # a message can carry the independent-batch flags and keep its message type intact
+        msg = Pyro5.protocol.SendingMessage(Pyro5.protocol.MSG_INVOKE,
+                                            Pyro5.protocol.FLAGS_BATCH | Pyro5.protocol.FLAGS_BATCH_INDEPENDENT,
+                                            7, 99, b"abcdefg")
+        header = msg.data[:Pyro5.protocol._header_size]
+        received = Pyro5.protocol.ReceivingMessage(header)
+        assert received.type == Pyro5.protocol.MSG_INVOKE
+        assert received.flags & Pyro5.protocol.FLAGS_BATCH_INDEPENDENT
+        assert received.seq == 7
+        # the per-call status constants are shared between the wire protocol and the client
+        assert Pyro5.client.BATCH_ITEM_OK == Pyro5.protocol.BATCH_ITEM_OK
+        assert Pyro5.client.BATCH_ITEM_FAILED == Pyro5.protocol.BATCH_ITEM_FAILED
+        assert Pyro5.client.BATCH_ITEM_UNKNOWN == Pyro5.protocol.BATCH_ITEM_UNKNOWN
+        assert Pyro5.client.BATCH_ITEM_NOT_EXECUTED == Pyro5.protocol.BATCH_ITEM_NOT_EXECUTED
 
     def test_annotations_errors(self):
         with pytest.raises(Pyro5.errors.ProtocolError):
